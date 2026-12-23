@@ -1,0 +1,67 @@
+# macOS
+.DS_Store
+
+# Xcode build products and per-user settings
+/build/
+/build-*/
+/.build/
+/DerivedData/
+*.xcarchive
+*.ipa
+*.dSYM
+*.dSYM.zip
+*.xctestrun
+*.xcactivitylog
+*.xcscmblueprint
+*.xcuserstate
+xcuserdata/
+*.xccheckout
+*.moved-aside
+
+# Local agent instructions and development validation artifacts
+AGENTS.md
+/Docs/
+/TestResults*/
+/TestArtifacts/
+/TestReports/
+/Artifacts/
+[Ss]creenshots/
+[Rr]ecordings/
+[Ll]ogs/
+*.xcresult
+*.log
+*.log.*
+*.trace
+*.crash
+*.ips
+*.xccrashpoint
+*.profraw
+*.profdata
+*.xccovreport
+*.xccovarchive
+
+# Local device inventories, diagnostics, and machine-specific test settings
+/Devices/
+/DeviceInfo/
+/DeviceLogs/
+/Diagnostics/
+*.local.xcconfig
+*.local.xctestplan
+*.local.xctestrun
+
+# Local signing credentials and configuration
+/LocalSecrets/
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile
+.env
+.env.*
+!.env.example
+
+# Downloaded dependencies and reference checkouts, restored by bootstrap
+/Downloads/
+/Reference/
+/Vendor/Clash.xcframework/
+/Vendor/THIRD_PARTY_LICENSES/
+/App/Licenses/THIRD_PARTY_LICENSES/

@@ -1,0 +1,39 @@
+{
+  "schema": 2,
+  "architecture": "pure-rust-l3-l4",
+  "rustCore": {
+    "manifest": "RustL3/Cargo.toml",
+    "crates": [
+      {
+        "name": "boringtun",
+        "version": "=0.6.0",
+        "purpose": "Userspace WireGuard / AmneziaWG L3 tunnel"
+      },
+      {
+        "name": "smoltcp",
+        "version": "=0.12.0",
+        "purpose": "Userspace IPv4/IPv6 TCP L4 stack"
+      },
+      {
+        "name": "aes",
+        "version": "0.8",
+        "purpose": "QUIC Initial header protection removal"
+      },
+      {
+        "name": "aes-gcm",
+        "version": "0.10",
+        "purpose": "QUIC Initial AEAD decryption for SNI sniffing"
+      },
+      {
+        "name": "hkdf",
+        "version": "0.12",
+        "purpose": "RFC 9001 QUIC Initial secret derivation"
+      },
+      {
+        "name": "sha2",
+        "version": "0.10",
+        "purpose": "HKDF-SHA256 primitive"
+      }
+    ]
+  }
+}

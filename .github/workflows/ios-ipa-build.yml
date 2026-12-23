@@ -1,0 +1,290 @@
+name: Build DSVPN Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Enable Continue-After-Errors in Xcode
+        run: defaults write com.apple.dt.Xcode PBXBuildsContinueAfterErrors -bool YES
+
+      - name: Cache RustL3 Cargo Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            RustL3/target
+          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/Cargo.lock', 'RustL3/src/**/*.rs') }}
+          restore-keys: |
+            rust-l3-${{ runner.os }}-
+
+      - name: Verify v6 Stability & Versioning Guardrails
+        id: v6_guardrails
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          {
+            set -e
+            MV=$(grep -E '^[[:space:]]*MARKETING_VERSION:' project.yml | head -n1 | awk '{print $2}')
+            BV=$(grep -E '^[[:space:]]*CURRENT_PROJECT_VERSION:' project.yml | head -n1 | awk '{print $2}')
+            echo "Checking MARKETING_VERSION=$MV CURRENT_PROJECT_VERSION=$BV"
+            if echo "$MV$BV" | grep -q '4'; then
+              echo "error: version or build number must not contain digit 4 ($MV / $BV)" >&2
+              exit 1
+            fi
+            if grep -rn "lookup_host" RustL3/src/ | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' | grep -q .; then
+              echo "error: forbidden tokio::net::lookup_host detected in RustL3/src/" >&2
+              exit 1
+            fi
+            if grep -n "unbounded_channel" RustL3/src/v4_engine.rs | grep -vE '^[0-9]+:[[:space:]]*//' | grep -q .; then
+              echo "error: forbidden unbounded_channel detected in RustL3/src/v4_engine.rs" >&2
+              exit 1
+            fi
+            echo "v6 guardrails passed."
+          } 2>&1 | tee build/logs/v6-guardrails.log
+
+      - name: Run Rust Core Unit Tests (--locked)
+        id: rust_tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          cargo test --locked --manifest-path RustL3/Cargo.toml --no-fail-fast -- --nocapture 2>&1 | tee build/logs/rust-l3-test.log
+
+      - name: Build Native Rust L3/L4 Core (Device & Simulator)
+        id: rust_build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          RC=0
+          bash Scripts/build_rust_l3.sh aarch64-apple-ios 2>&1 | tee build/logs/rust-l3-device.log || RC=1
+          bash Scripts/build_rust_l3.sh aarch64-apple-ios-sim 2>&1 | tee build/logs/rust-l3-sim.log || RC=1
+          exit $RC
+
+      - name: Generate Xcode Project
+        id: bootstrap
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          bash Scripts/bootstrap.sh 2>&1 | tee build/logs/bootstrap.log
+
+      - name: Run Unit Tests (iOS Simulator)
+        id: unit_tests
+        if: steps.bootstrap.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          SIM_ID="$(xcrun simctl list devices available | grep -m1 -E 'iPhone [0-9]+' | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/' || true)"
+          if [ -n "$SIM_ID" ]; then
+            SIM_DEST="platform=iOS Simulator,id=$SIM_ID"
+          else
+            SIM_DEST="generic/platform=iOS Simulator"
+          fi
+          echo "Running DSVPNTests on $SIM_DEST"
+          xcodebuild \
+            -project DSVPN.xcodeproj \
+            -scheme DSVPN \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "$SIM_DEST" \
+            -derivedDataPath build/DerivedDataSim \
+            CODE_SIGNING_ALLOWED=NO \
+            test 2>&1 | tee build/logs/xcodebuild-test.log
+
+      - name: Build Unsigned Release App (Device)
+        id: release_build
+        if: steps.bootstrap.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          xcodebuild \
+            -project DSVPN.xcodeproj \
+            -scheme DSVPN \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build/logs/xcodebuild.log
+
+      - name: Collect Independent Target Diagnostics On Failure
+        id: extra_diag
+        if: steps.bootstrap.outcome == 'success' && (steps.unit_tests.outcome != 'success' || steps.release_build.outcome != 'success')
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          # Compile PacketTunnel independently so its diagnostics are never masked by an App target failure.
+          xcodebuild \
+            -project DSVPN.xcodeproj \
+            -target PacketTunnel \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build/logs/xcodebuild-packettunnel.log || true
+
+      - name: Package Unsigned IPA
+        id: package_ipa
+        if: >-
+          steps.v6_guardrails.outcome == 'success' &&
+          steps.rust_tests.outcome == 'success' &&
+          steps.rust_build.outcome == 'success' &&
+          steps.bootstrap.outcome == 'success' &&
+          steps.unit_tests.outcome == 'success' &&
+          steps.release_build.outcome == 'success'
+        shell: bash
+        run: |
+          set -o pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/DSVPN.app"
+          test -d "$APP_PATH"
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
+          APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist")
+          IPA_NAME="DSVPN-v${APP_VERSION}-b${APP_BUILD}-unsigned.ipa"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (cd build && zip -qry "$IPA_NAME" Payload)
+          if [ -f "RustL3/Cargo.lock" ]; then
+            cp -f "RustL3/Cargo.lock" build/Cargo.lock
+            ls -lh build/Cargo.lock
+          fi
+          ls -lh "build/$IPA_NAME"
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=DSVPN-v${APP_VERSION}-b${APP_BUILD}-unsigned-ipa" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Unsigned IPA Artifact
+        if: >-
+          steps.v6_guardrails.outcome == 'success' &&
+          steps.rust_tests.outcome == 'success' &&
+          steps.rust_build.outcome == 'success' &&
+          steps.bootstrap.outcome == 'success' &&
+          steps.unit_tests.outcome == 'success' &&
+          steps.release_build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package_ipa.outputs.artifact_name }}
+          path: |
+            build/${{ steps.package_ipa.outputs.ipa_name }}
+            build/Cargo.lock
+          if-no-files-found: error
+
+      - name: Collect Build Error Summary
+        if: >-
+          always() && (
+            steps.v6_guardrails.outcome != 'success' ||
+            steps.rust_tests.outcome != 'success' ||
+            steps.rust_build.outcome != 'success' ||
+            steps.bootstrap.outcome != 'success' ||
+            steps.unit_tests.outcome != 'success' ||
+            steps.release_build.outcome != 'success'
+          )
+        shell: bash
+        run: |
+          mkdir -p build/logs
+          {
+            echo "=== DSVPN Full Build & Test Error Summary ==="
+            echo "Commit: ${{ github.sha }}"
+            echo "Ref: ${{ github.ref }}"
+            echo "Timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "v6 Guardrails Outcome: ${{ steps.v6_guardrails.outcome }}"
+            echo "Rust Tests Outcome: ${{ steps.rust_tests.outcome }}"
+            echo "Rust Build Outcome: ${{ steps.rust_build.outcome }}"
+            echo "Bootstrap Outcome: ${{ steps.bootstrap.outcome }}"
+            echo "Unit Tests Outcome: ${{ steps.unit_tests.outcome }}"
+            echo "Release Build Outcome: ${{ steps.release_build.outcome }}"
+            echo ""
+            for lf in \
+              build/logs/v6-guardrails.log \
+              build/logs/rust-l3-test.log \
+              build/logs/rust-l3-device.log \
+              build/logs/rust-l3-sim.log \
+              build/logs/bootstrap.log \
+              build/logs/xcodebuild-test.log \
+              build/logs/xcodebuild.log \
+              build/logs/xcodebuild-packettunnel.log; do
+              if [ -f "$lf" ]; then
+                echo "=== $lf (All Errors & Failed Tests) ==="
+                if grep -q -E "error:|error\[E|fatal error:|panicked at|ld: |Undefined symbol|Test Case .* failed|failed -|\*\* BUILD FAILED \*\*|\*\* TEST FAILED \*\*" "$lf"; then
+                  grep -n -C 2 -E "error:|error\[E|fatal error:|panicked at|ld: |Undefined symbol|Test Case .* failed|failed -|\*\* BUILD FAILED \*\*|\*\* TEST FAILED \*\*" "$lf" | head -n 400
+                else
+                  echo "(no errors detected)"
+                fi
+                echo ""
+              fi
+            done
+          } > build/logs/error-summary.txt
+
+          # Also publish directly to the GitHub Actions job summary page for one-glance triage.
+          {
+            echo "## DSVPN Build & Test Error Summary"
+            echo ""
+            echo "| Stage | Outcome |"
+            echo "| :--- | :--- |"
+            echo "| v6 Guardrails | \`${{ steps.v6_guardrails.outcome }}\` |"
+            echo "| Rust Tests (--locked) | \`${{ steps.rust_tests.outcome }}\` |"
+            echo "| Rust Build | \`${{ steps.rust_build.outcome }}\` |"
+            echo "| XcodeGen Bootstrap | \`${{ steps.bootstrap.outcome }}\` |"
+            echo "| iOS Simulator Unit Tests | \`${{ steps.unit_tests.outcome }}\` |"
+            echo "| Release Device Build | \`${{ steps.release_build.outcome }}\` |"
+            echo ""
+            echo '```text'
+            head -n 300 build/logs/error-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Build Error Logs Artifact
+        if: >-
+          always() && (
+            steps.v6_guardrails.outcome != 'success' ||
+            steps.rust_tests.outcome != 'success' ||
+            steps.rust_build.outcome != 'success' ||
+            steps.bootstrap.outcome != 'success' ||
+            steps.unit_tests.outcome != 'success' ||
+            steps.release_build.outcome != 'success'
+          )
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSVPN-build-error-logs
+          path: build/logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Fail Job If Any Stage Failed
+        if: >-
+          always() && (
+            steps.v6_guardrails.outcome != 'success' ||
+            steps.rust_tests.outcome != 'success' ||
+            steps.rust_build.outcome != 'success' ||
+            steps.bootstrap.outcome != 'success' ||
+            steps.unit_tests.outcome != 'success' ||
+            steps.release_build.outcome != 'success'
+          )
+        run: |
+          echo "Build failed — v6 guardrails: ${{ steps.v6_guardrails.outcome }}, Rust tests: ${{ steps.rust_tests.outcome }}, Rust build: ${{ steps.rust_build.outcome }}, Bootstrap: ${{ steps.bootstrap.outcome }}, Unit tests: ${{ steps.unit_tests.outcome }}, Release build: ${{ steps.release_build.outcome }}" >&2
+          exit 1
